@@ -534,6 +534,7 @@ final class AppModel: ObservableObject, AgentHost {
     func stop() {
         answerRequest(nil)
         task?.cancel()
+        builder.stop() // a build the turn started (or any build running) ends too
     }
 
     func newChat() {

@@ -790,5 +790,39 @@ if (r.ok) {
   check('binary DXF is refused', !r.ok && /binary DXF/.test(r.error.message), r.error?.message);
 }
 
+// memory guard: past a build's memory limit (script heap and geometry meshes together) the build fails
+// with an error at the line it reached, the core is not damaged, and the next build is not affected
+{
+  check('the default limit is 1.5 GB', rt.memoryLimit() === 1536 * 1048576, String(rt.memoryLimit()));
+  rt.setMemoryLimit(64 * 1048576);
+  r = rt.run({ 'main.js': 'const s = box(1);\nreturn sphere(10, { segments: 3000 });' });
+  check('geometry past the limit is a build error', !r.ok && r.error.message === 'The model needs more memory than a build may use (64 MB)' && r.error.line === 2, JSON.stringify(r.error));
+  r = rt.run({ 'main.js': 'const k = [];\nfor (let i = 0; i < 1e7; i++) k.push({ i, s: "x" + i });\nreturn box(1);' });
+  check('script memory past the limit is a build error', !r.ok && r.error.message === 'The model needs more memory than a build may use (64 MB)' && r.error.line === 2, JSON.stringify(r.error));
+  r = rt.run({ 'main.js': 'return box(10).union(box(5).translate(8, 8, 8));' });
+  check('the next build is unaffected (no leftover jobs, no leftover limit)', r.ok && near(r.parts[0].volume, 1125), r.error?.message);
+  rt.setMemoryLimit(0);
+  r = rt.run({ 'main.js': 'return sphere(10, { segments: 40000 });' });
+  check('past what WebAssembly can address is a build error, not an abort', !r.ok && r.error.message === 'The model needs more memory than there is', JSON.stringify(r.error));
+  r = rt.run({ 'main.js': 'const k = [];\nfor (let i = 0; i < 1e8; i++) k.push({ i, s: "x" + i });\nreturn box(1);' });
+  check('so is the script running out of what WebAssembly can address', !r.ok && r.error.message === 'The model needs more memory than there is' && r.error.line === 2, JSON.stringify(r.error));
+  r = rt.run({ 'main.js': 'return box(10).subtract(box(2, 20, 2));' });
+  check('and the core still builds', r.ok && near(r.parts[0].volume, 960), r.error?.message);
+  rt.setMemoryLimit(1536 * 1048576);
+}
+
+// time limit: a headless build that never finishes is stopped (the command line's --timeout), and the next runs
+{
+  const { buildProject } = await import('../../src/headless.js');
+  const { Project } = await import('../../src/project.js');
+  const project = (src) => { const p = new Project(); p.set('main.js', src); return p; };
+  const t0 = Date.now();
+  let err = null;
+  try { await buildProject(project('let i = 0;\nwhile (true) i++;'), { timeout: 1 }); } catch (e) { err = e; }
+  check('a build past its time limit is stopped', err?.message === 'The build took longer than 1 s and was stopped' && Date.now() - t0 < 5000, err?.message);
+  const ok = await buildProject(project('return box(10);'), { timeout: 30 });
+  check('and the next timed build runs', near(ok.meshes[0].volume, 1000));
+}
+
 console.log(failed ? `${failed} failed` : 'all passed');
 process.exit(failed ? 1 : 0);

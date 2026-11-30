@@ -74,14 +74,48 @@ public struct TemenBuildResult: Sendable {
     public var ok: Bool { error == nil }
 }
 
+/// Stops a TemenCore's build from any thread: hand it to whatever decides a build should end (a Stop button,
+/// a timer). Safe to keep after the core is gone: it then does nothing.
+public final class TemenStopHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var core: OpaquePointer?
+
+    init(_ core: OpaquePointer) { self.core = core }
+
+    /// Stops the build in progress at the script's next instruction (or between the sub-booleans of a boolean
+    /// being evaluated); it fails with "The build was stopped". A call while no build runs is forgotten.
+    public func stop() {
+        lock.lock(); defer { lock.unlock() }
+        if let core { temen_interrupt(core) }
+    }
+
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        core = nil
+    }
+}
+
 /// The modelling runtime. Create one and build projects with it; each build starts from a clean script state.
 public final class TemenCore {
     let core: OpaquePointer // internal: TemenRender.swift draws with it
     private var messages: [TemenMessage] = []
 
+    /// Stops this core's build from another thread (see TemenStopHandle).
+    public let stopHandle: TemenStopHandle
+
+    /// The memory a build may use, in bytes: the script engine's heap and the geometry kernel's meshes
+    /// together; 0 = no limit (the default). Past it the build fails with an error. iOS ends an app that
+    /// takes too much memory rather than refusing it, so an app should set this below what it may use
+    /// (os_proc_available_memory).
+    public var memoryLimit: Int {
+        get { Int(temen_memory_limit(core)) }
+        set { temen_set_memory_limit(core, newValue > 0 ? newValue : 0) }
+    }
+
     public init() throws {
         guard let c = temen_new() else { throw TemenBuildError(message: "the TemenCAD core could not start", file: nil, line: nil) }
         core = c
+        stopHandle = TemenStopHandle(c)
         temen_set_message_fn(core, { ud, kind, text, file, line in
             let me = Unmanaged<TemenCore>.fromOpaque(ud!).takeUnretainedValue()
             me.messages.append(TemenMessage(kind: kind == TEMEN_WARN ? .warning : .log,
@@ -91,14 +125,28 @@ public final class TemenCore {
         }, Unmanaged.passUnretained(self).toOpaque())
     }
 
-    deinit { temen_free(core) }
+    deinit {
+        stopHandle.invalidate() // a stop from another thread can no longer reach the core being freed
+        temen_free(core)
+    }
 
     /// Version strings of the engine and kernel.
     public static var version: String { String(cString: temen_version()) }
 
     /// Build a project: `files` maps project paths ("main.js", "parts/lid.js", "Logo.ttf", "photo.png") to their bytes.
-    public func build(files: [String: Data]) -> TemenBuildResult {
+    /// With a `timeLimit` (seconds) a build still running then is stopped, and fails with "The build was stopped".
+    public func build(files: [String: Data], timeLimit: TimeInterval? = nil) -> TemenBuildResult {
         messages.removeAll()
+        var timer: DispatchSourceTimer?
+        if let timeLimit, timeLimit > 0 {
+            let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            let handle = stopHandle
+            t.schedule(deadline: .now() + timeLimit)
+            t.setEventHandler { handle.stop() }
+            t.resume()
+            timer = t
+        }
+        defer { timer?.cancel() }
         // Keep every buffer alive and pinned for the duration of the run.
         let names = files.keys.sorted()
         let datas = names.map { files[$0]! }

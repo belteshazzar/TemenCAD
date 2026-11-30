@@ -6,7 +6,8 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { initCore, runScriptCore } from './core-runner.js';
+import { Worker } from 'node:worker_threads';
+import { initCore, runScriptCore, ScriptError } from './core-runner.js';
 import { Project, ENTRY, PROJECT_EXT, ACCEPTED_EXT, extOf, findImports, resolveImport, isScript, isTextFile } from './project.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -14,10 +15,52 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 /** Start the core (idempotent). Kept under its old name for callers that initialised the engine themselves. */
 export function initEngine() { return initCore(); }
 
-/** Build a Project. Rejects with a ScriptError ({ message, file, line, trace }) on failure. */
-export async function buildProject(project, { onLog = () => {}, onWarn = () => {} } = {}) {
-  await initCore();
-  return runScriptCore(project.toFiles(), (m) => { if (m.type === 'log') onLog(m.text); else if (m.type === 'warn') onWarn(m); });
+/**
+ * Build a Project. Rejects with a ScriptError ({ message, file, line, trace }) on failure.
+ * `timeout` (seconds) runs the build on a worker thread that is ended when the time is up, so a script
+ * that never finishes cannot hang the process: the build then fails with "The build took longer than
+ * N s and was stopped". `memoryLimit` (bytes) is the build's memory limit (the core's default when
+ * omitted; 0 = up to what WebAssembly can address). The core on this thread is started either way, for
+ * callers that render afterwards.
+ */
+export async function buildProject(project, { onLog = () => {}, onWarn = () => {}, timeout = 0, memoryLimit = null } = {}) {
+  const rt = await initCore();
+  const post = (m) => { if (m.type === 'log') onLog(m.text); else if (m.type === 'warn') onWarn(m); };
+  if (!(timeout > 0)) {
+    if (memoryLimit != null) rt.setMemoryLimit(memoryLimit);
+    return runScriptCore(project.toFiles(), post);
+  }
+  return buildInWorker(project.toFiles(), post, timeout, memoryLimit);
+}
+
+/* One worker for every timed build; a build that runs out of time takes it with it. */
+let worker = null, nextId = 0;
+function buildInWorker(files, post, timeout, memoryLimit) {
+  if (!worker) worker = new Worker(new URL('./build-worker.js', import.meta.url));
+  const w = worker, id = ++nextId;
+  w.ref();
+  return new Promise((resolve, reject) => {
+    const done = () => { clearTimeout(timer); w.off('message', onMessage); w.off('error', onError); w.off('exit', onExit); if (worker === w) w.unref(); };
+    const onMessage = (m) => {
+      if (m.id !== id) return;
+      if (m.type === 'result') { done(); resolve(m.result); }
+      else if (m.type === 'error') { done(); reject(new ScriptError(m.message, m.trace ?? [])); }
+      else post(m);
+    };
+    const lost = (message) => { done(); if (worker === w) worker = null; reject(new ScriptError(message, [])); };
+    const onError = (err) => lost(`The TemenCAD core failed: ${err?.message ?? err}`);
+    const onExit = (code) => lost(`The TemenCAD core stopped unexpectedly (exit code ${code})`);
+    const timer = setTimeout(() => {
+      done();
+      if (worker === w) worker = null;
+      w.terminate();
+      reject(new ScriptError(`The build took longer than ${timeout} s and was stopped`, []));
+    }, timeout * 1000);
+    w.on('message', onMessage);
+    w.on('error', onError);
+    w.on('exit', onExit);
+    w.postMessage({ id, files, memoryLimit });
+  });
 }
 
 /** A project from a script on disk: the script becomes main.js and its imports are read relative to it, recursively. */

@@ -1,13 +1,42 @@
 import Foundation
 import TemenCAD
+#if canImport(os)
+import os
+#endif
 
 /// Builds projects on the native TemenCAD core. A TemenCore is single-threaded, so it lives in an actor.
+///
+/// A build cannot take the app down: a script that never ends is stopped after `timeLimit` seconds (or by
+/// `stop()`, from any thread), and one that wants more memory than the app can spare fails with an error,
+/// where iOS would otherwise end the app.
 actor ModelBuilder {
     private var core: TemenCore?
+    /// The running core's stop, readable without waiting for the actor (which a running build holds).
+    private nonisolated let stopper = StopBox()
+
+    /// Seconds a build may run.
+    static let timeLimit: TimeInterval = 120
 
     func build(_ project: Project) -> TemenBuildResult? {
-        if core == nil { core = try? TemenCore() }
-        return core?.build(files: project.files)
+        if core == nil, let c = try? TemenCore() { core = c; stopper.set(c.stopHandle) }
+        guard let core else { return nil }
+        core.memoryLimit = Self.memoryLimit()
+        return core.build(files: project.files, timeLimit: Self.timeLimit)
+    }
+
+    /// Stops the build in progress, if any.
+    nonisolated func stop() { stopper.get()?.stop() }
+
+    /// Half of what the app may still allocate before iOS ends it: the build's own buffers, the meshes it hands
+    /// back and what the geometry kernel allocates outside its meshes come on top of what the limit counts.
+    /// Where the system does not say (the simulator, a Mac), 1.5 GB.
+    static func memoryLimit() -> Int {
+        var available = 0
+        #if os(iOS) || os(visionOS)
+        available = Int(os_proc_available_memory())
+        #endif
+        guard available > 0 else { return 1536 << 20 }
+        return max(available / 2, 128 << 20)
     }
 
     /// The render sheet of built parts (the web app's, pixel for pixel).
@@ -65,4 +94,12 @@ enum BuildReport {
         let n = r.parts.filter { !$0.hidden && !$0.ghost }.count
         return "Built \(n) part\(n == 1 ? "" : "s") in \(Int(r.milliseconds)) ms"
     }
+}
+
+/// Holds the core's stop handle for the actor's nonisolated stop().
+private final class StopBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: TemenStopHandle?
+    func set(_ h: TemenStopHandle) { lock.lock(); handle = h; lock.unlock() }
+    func get() -> TemenStopHandle? { lock.lock(); defer { lock.unlock() }; return handle }
 }

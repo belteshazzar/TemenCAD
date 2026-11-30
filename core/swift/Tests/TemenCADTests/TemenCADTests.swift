@@ -30,6 +30,37 @@ final class TemenCADTests: XCTestCase {
         XCTAssertTrue(r.annotations[0].contains("\"type\":\"dimension\""))
     }
 
+    func testTimeLimitStopsAScriptThatNeverEnds() throws {
+        let core = try TemenCore()
+        let r = core.build(files: ["main.js": Data("let i = 0;\nwhile (true) i++;\nreturn box(1)".utf8)], timeLimit: 0.3)
+        XCTAssertEqual(r.error?.message, "The build was stopped")
+        XCTAssertEqual(r.error?.line, 2)
+        XCTAssertTrue(core.build(script: "return box(10)").ok) // and the next build is not stopped
+    }
+
+    func testStopHandleStopsFromAnotherThread() throws {
+        let core = try TemenCore()
+        let handle = core.stopHandle
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { handle.stop() }
+        let r = core.build(script: "function spin() { for (;;) {} }\nspin();\nreturn box(1)")
+        XCTAssertEqual(r.error?.message, "The build was stopped")
+        XCTAssertEqual(r.error?.line, 1)
+        XCTAssertTrue(core.build(script: "return box(10).subtract(cylinder(2, 20))").ok)
+    }
+
+    func testMemoryLimitIsABuildErrorNotACrash() throws {
+        let core = try TemenCore()
+        XCTAssertEqual(core.memoryLimit, 0)
+        core.memoryLimit = 64 << 20
+        let geometry = core.build(script: "return sphere(10, { segments: 3000 })")
+        XCTAssertEqual(geometry.error?.message, "The model needs more memory than a build may use (64 MB)")
+        let script = core.build(script: "const k = []; for (let i = 0; i < 1e7; i++) k.push({ i, s: 'x' + i }); return box(1)")
+        XCTAssertEqual(script.error?.message, "The model needs more memory than a build may use (64 MB)")
+        let after = core.build(script: "return box(10).union(box(5).translate([8, 8, 8]))")
+        XCTAssertTrue(after.ok, after.error?.message ?? "")
+        XCTAssertEqual(after.parts.first?.volume ?? 0, 1125, accuracy: 1e-6)
+    }
+
     func testErrorsNameTheScriptLine() throws {
         let core = try TemenCore()
         let r = core.build(script: "const w = 5;\nassert(w > 10, 'too narrow');\nreturn box(w)")

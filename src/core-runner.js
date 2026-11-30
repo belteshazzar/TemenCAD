@@ -17,7 +17,15 @@ let runtime = null;
 /** Build a project on the core. `files` is { name: string | ArrayBuffer }; `post` receives log and warn messages during the run. */
 export async function runScriptCore(files, post) {
   const rt = await initCore();
-  const r = rt.run(files);
+  let r;
+  try {
+    r = rt.run(files);
+  } catch (err) {
+    // The core guards against running out of memory and failing in the geometry kernel, but should the
+    // wasm module abort anyway, it is unusable: start a fresh one for the next build rather than reuse it.
+    runtime = null; started = null;
+    throw new ScriptError(`The TemenCAD core stopped unexpectedly (${err?.message ?? err}); it will restart for the next build`, []);
+  }
   for (const m of r.messages) {
     if (m.kind === 'warn') post({ type: 'warn', text: m.text, file: m.file, line: m.line, trace: m.file ? [{ file: m.file, line: m.line }] : [] });
     else post({ type: 'log', text: m.text });
