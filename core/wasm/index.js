@@ -16,6 +16,10 @@ export async function createRuntime(moduleOptions = {}) {
   const M = await createTemenCore(moduleOptions);
   if (!M._tw_init()) throw new Error('TemenCAD core failed to start');
   const str = (ptr) => (ptr ? M.UTF8ToString(ptr) : null);
+  /* A refused allocation is 0, and under wasm address 0 is ordinary memory: writing there would corrupt the
+   * core silently, so every allocation is checked. */
+  const malloc = (n) => { const p = M._malloc(n); if (!p) throw new Error('The TemenCAD core is out of memory'); return p; };
+  const added = (ok) => { if (!ok) throw new Error('The TemenCAD core is out of memory'); };
 
   const run = (files) => {
     M._tw_clear_files();
@@ -23,20 +27,21 @@ export async function createRuntime(moduleOptions = {}) {
       let bytes;
       if (typeof content === 'string') {
         const n = M.lengthBytesUTF8(content);
-        const p = M._malloc(n + 1);
+        const p = malloc(n + 1);
         M.stringToUTF8(content, p, n + 1);
         bytes = { ptr: p, len: n };
       } else {
         const u8 = content instanceof Uint8Array ? content : new Uint8Array(content);
-        const p = M._malloc(u8.length || 1);
+        const p = malloc(u8.length || 1);
         M.HEAPU8.set(u8, p);
         bytes = { ptr: p, len: u8.length };
       }
       const nameLen = M.lengthBytesUTF8(name) + 1;
-      const namePtr = M._malloc(nameLen);
+      const namePtr = malloc(nameLen);
       M.stringToUTF8(name, namePtr, nameLen);
-      M._tw_add_file(namePtr, bytes.ptr, bytes.len);
+      const ok = M._tw_add_file(namePtr, bytes.ptr, bytes.len);
       M._free(namePtr);
+      added(ok);
     }
     const status = M._tw_run();
     const messages = [];
@@ -71,7 +76,7 @@ export async function createRuntime(moduleOptions = {}) {
 
   /** Outlines of a string for drawing labels: { rings: [[[x, y], ...]], width }. Throws on an unknown font. */
   const textOutlines = (text, { size = 10, font = 'Inter', align = 'left', letterSpacing = 0, kerning = true, curveSegments = 8 } = {}) => {
-    const alloc = (s) => { const n = M.lengthBytesUTF8(s) + 1; const p = M._malloc(n); M.stringToUTF8(s, p, n); return p; };
+    const alloc = (s) => { const n = M.lengthBytesUTF8(s) + 1; const p = malloc(n); M.stringToUTF8(s, p, n); return p; };
     const t = alloc(text), f = alloc(font);
     const p = M._tw_text_outlines(t, f, size, align === 'center' ? 1 : align === 'right' ? 2 : 0, letterSpacing, kerning ? 1 : 0, curveSegments);
     M._free(t); M._free(f);
@@ -81,7 +86,7 @@ export async function createRuntime(moduleOptions = {}) {
 
   /** The part of a closed mesh with coordinate[axis] <= value, cut face filled; null when nothing remains. */
   const cutMesh = (positions, indices, axis, value) => {
-    const pp = M._malloc(positions.length * 4), ip = M._malloc(indices.length * 4);
+    const pp = malloc(positions.length * 4), ip = malloc(indices.length * 4);
     M.HEAPF32.set(positions, pp >> 2); M.HEAPU32.set(indices, ip >> 2);
     const status = M._tw_cut_mesh(pp, positions.length / 3, ip, indices.length / 3, 'xyz'.indexOf(axis), value);
     M._free(pp); M._free(ip);
@@ -92,8 +97,8 @@ export async function createRuntime(moduleOptions = {}) {
     return { positions: Float32Array.from(M.HEAPF32.subarray(po, po + nv * 3)), indices: Uint32Array.from(M.HEAPU32.subarray(io, io + nt * 3)) };
   };
 
-  const putBytes = (u8) => { const p = M._malloc(u8.length || 1); M.HEAPU8.set(u8, p); return p; };
-  const putString = (s) => { const n = M.lengthBytesUTF8(s) + 1; const p = M._malloc(n); M.stringToUTF8(s, p, n); return p; };
+  const putBytes = (u8) => { const p = malloc(u8.length || 1); M.HEAPU8.set(u8, p); return p; };
+  const putString = (s) => { const n = M.lengthBytesUTF8(s) + 1; const p = malloc(n); M.stringToUTF8(s, p, n); return p; };
   const bytesAt = (ptr, len) => M.HEAPU8.slice(ptr, ptr + len);
 
   /**
@@ -106,8 +111,9 @@ export async function createRuntime(moduleOptions = {}) {
     M._tw_conv_clear();
     for (const [key, bytes] of blobs instanceof Map ? blobs : Object.entries(blobs)) {
       const k = putString(key);
-      M._tw_conv_add_blob(k, putBytes(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)), bytes.byteLength ?? bytes.length);
+      const ok = M._tw_conv_add_blob(k, putBytes(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)), bytes.byteLength ?? bytes.length);
       M._free(k);
+      added(ok);
     }
     const text = new TextEncoder().encode(typeof json === 'string' ? json : JSON.stringify(json));
     const jp = putBytes(text);
@@ -131,8 +137,9 @@ export async function createRuntime(moduleOptions = {}) {
       if (!name.startsWith('.assistant/')) continue;
       const k = putString(name);
       const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      M._tw_conv_add_file(k, putBytes(u8), u8.length);
+      const ok = M._tw_conv_add_file(k, putBytes(u8), u8.length);
       M._free(k);
+      added(ok);
     }
     const status = M._tw_conv_unpack();
     if (status < 0) { const e = str(M._tw_conv_error()); M._tw_conv_clear(); throw new Error(e); }
@@ -158,5 +165,15 @@ export async function createRuntime(moduleOptions = {}) {
     return { message: str(M._tw_check_message()), line: M._tw_check_line(), column: M._tw_check_column() };
   };
 
-  return { run, textOutlines, cutMesh, checkScript, packConversation, unpackConversation, version: str(M._tw_version()) };
+  /**
+   * The memory a build may use, in bytes: the script engine's heap and the geometry kernel's meshes together
+   * (1.5 GB by default; 0 = up to what WebAssembly can address). Past it, or past what the browser grants,
+   * the build fails with an error rather than crashing the core.
+   */
+  const setMemoryLimit = (bytes) => M._tw_set_memory_limit(bytes);
+  const memoryLimit = () => M._tw_memory_limit();
+  /** Bytes the geometry kernel's meshes hold now (for tests: back near 0 after a build). */
+  const geometryHeld = () => M._tw_geometry_held();
+
+  return { run, textOutlines, cutMesh, checkScript, packConversation, unpackConversation, setMemoryLimit, memoryLimit, geometryHeld, version: str(M._tw_version()) };
 }

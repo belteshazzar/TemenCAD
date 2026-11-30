@@ -30,9 +30,20 @@ static void clear_msgs(void) {
     g_n_msgs = 0;
 }
 
+/* Grows a list by doubling; false (the list as it was) when memory is refused. Under wasm a NULL is not
+ * a crash but a write over address 0, so every growth here is checked. */
+static int grow(void **list, size_t *cap, size_t n, size_t size, size_t first) {
+    if (n < *cap) return 1;
+    size_t c = *cap ? *cap * 2 : first;
+    void *p = realloc(*list, c * size);
+    if (!p) return 0;
+    *list = p; *cap = c;
+    return 1;
+}
+
 static void on_message(void *ud, TemenMessageKind kind, const char *text, const char *file, int line) {
     (void)ud;
-    if (g_n_msgs == g_cap_msgs) { g_cap_msgs = g_cap_msgs ? g_cap_msgs * 2 : 32; g_msgs = realloc(g_msgs, g_cap_msgs * sizeof *g_msgs); }
+    if (!grow((void **)&g_msgs, &g_cap_msgs, g_n_msgs, sizeof *g_msgs, 32)) return; /* dropped: no memory to keep it */
     g_msgs[g_n_msgs].kind = kind;
     g_msgs[g_n_msgs].text = strdup(text);
     g_msgs[g_n_msgs].file = file ? strdup(file) : NULL;
@@ -51,14 +62,21 @@ EXPORT int tw_init(void) {
 
 EXPORT void tw_clear_files(void) { clear_files(); }
 
-/* The wrapper allocates `data` with _malloc; the glue owns it from here. */
-EXPORT void tw_add_file(const char *name, void *data, int len) {
-    if (g_n_files == g_cap_files) { g_cap_files = g_cap_files ? g_cap_files * 2 : 16; g_files = realloc(g_files, g_cap_files * sizeof *g_files); }
-    g_files[g_n_files].name = strdup(name);
+/* The wrapper allocates `data` with _malloc; the glue owns it from here. 0 when memory is refused. */
+EXPORT int tw_add_file(const char *name, void *data, int len) {
+    char *n = strdup(name);
+    if (!n || !grow((void **)&g_files, &g_cap_files, g_n_files, sizeof *g_files, 16)) { free(n); free(data); return 0; }
+    g_files[g_n_files].name = n;
     g_files[g_n_files].data = data;
     g_files[g_n_files].len = (size_t)len;
     g_n_files++;
+    return 1;
 }
+
+/* the build's memory limit in bytes (temen_set_memory_limit); 0 = none */
+EXPORT void tw_set_memory_limit(double bytes) { if (tw_init()) temen_set_memory_limit(g_core, bytes > 0 ? (size_t)bytes : 0); }
+EXPORT double tw_memory_limit(void) { return tw_init() ? (double)temen_memory_limit(g_core) : 0; }
+EXPORT double tw_geometry_held(void) { return (double)temen_geometry_held(); }
 
 EXPORT int tw_run(void) {
     clear_msgs();
@@ -136,19 +154,23 @@ static void clear_conv(void) {
 EXPORT void tw_conv_clear(void) { clear_conv(); }
 
 /* `data` allocated with _malloc by the wrapper; the glue owns it from here. */
-EXPORT void tw_conv_add_blob(const char *key, void *data, int len) {
-    if (g_n_blobs == g_cap_blobs) { g_cap_blobs = g_cap_blobs ? g_cap_blobs * 2 : 16; g_blobs = realloc(g_blobs, g_cap_blobs * sizeof *g_blobs); }
-    g_blobs[g_n_blobs].key = strdup(key);
+EXPORT int tw_conv_add_blob(const char *key, void *data, int len) {
+    char *k = strdup(key);
+    if (!k || !grow((void **)&g_blobs, &g_cap_blobs, g_n_blobs, sizeof *g_blobs, 16)) { free(k); free(data); return 0; }
+    g_blobs[g_n_blobs].key = k;
     g_blobs[g_n_blobs].data = data;
     g_blobs[g_n_blobs].len = (size_t)len;
     g_n_blobs++;
+    return 1;
 }
-EXPORT void tw_conv_add_file(const char *name, void *data, int len) {
-    if (g_n_conv_files == g_cap_conv_files) { g_cap_conv_files = g_cap_conv_files ? g_cap_conv_files * 2 : 16; g_conv_files = realloc(g_conv_files, g_cap_conv_files * sizeof *g_conv_files); }
-    g_conv_files[g_n_conv_files].name = strdup(name);
+EXPORT int tw_conv_add_file(const char *name, void *data, int len) {
+    char *n = strdup(name);
+    if (!n || !grow((void **)&g_conv_files, &g_cap_conv_files, g_n_conv_files, sizeof *g_conv_files, 16)) { free(n); free(data); return 0; }
+    g_conv_files[g_n_conv_files].name = n;
     g_conv_files[g_n_conv_files].data = data;
     g_conv_files[g_n_conv_files].len = (size_t)len;
     g_n_conv_files++;
+    return 1;
 }
 
 /* Packs the JSON with the pushed blobs: the number of archive entries written, or -1 (tw_conv_error). */

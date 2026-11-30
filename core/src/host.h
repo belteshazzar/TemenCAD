@@ -74,7 +74,32 @@ struct TemenCore {
 
     TemenMessageFn message_fn;
     void *message_ud;
+
+    /* guard.cpp: the build's memory limit (engine and geometry together; 0 = none), whether the run met
+     * it, a geometry kernel failure's message, and the stopping state (TemenGuard) */
+    size_t memory_limit;
+    bool memory_exceeded;
+    char kernel_error[200];
+    void *guard;
 };
+
+/* A native of the __cad namespace; registered through temen_guarded_native with the entry as userdata. */
+typedef struct TemenNativeEntry { const char *name; JsNativeFn fn; } TemenNativeEntry;
+
+/* guard.cpp */
+bool temen_guard_init(TemenCore *core);
+void temen_guard_free(TemenCore *core);
+bool temen_guard_begin(TemenCore *core);      /* a run starts on this thread */
+void temen_guard_end(TemenCore *core);
+bool temen_guard_stopped(TemenCore *core);    /* temen_interrupt was called during this run */
+void temen_guard_sync_limit(TemenCore *core); /* the engine's share of the limit: what the geometry leaves */
+struct ManifoldExecutionContext *temen_guard_context(TemenCore *core);
+void temen_attach_context(ManifoldManifold *m, struct ManifoldExecutionContext *ctx);
+bool temen_guarded_native(JsContext *ctx, JsValue this_val, const JsValue *args, int argc, JsValue *result);
+bool temen_guard_call(TemenCore *core, bool (*fn)(TemenCore *, void *), void *arg);
+int temen_cut_mesh_unguarded(TemenCore *core, const float *positions, size_t n_verts, const uint32_t *indices, size_t n_tris,
+                             int axis, double value, TemenPart *out);
+void temen_note_error(TemenCore *core, const char *msg); /* host.c: temen_error() until the next run */
 
 /* host.c */
 void temen_message(TemenCore *core, TemenMessageKind kind, const char *text, const char *file, int line);

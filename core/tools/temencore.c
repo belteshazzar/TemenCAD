@@ -4,12 +4,15 @@
  *   temencore model.js [-o out.stl]        a single script (it becomes main.js)
  *   temencore project-dir [-o out.stl]     a folder with main.js and its imports
  *   temencore project.temen [-o out.stl]   a .temen project archive (a zip)
+ *   --timeout S, --memory MB               stop a build after S seconds / past MB megabytes
  *
  * Prints messages as the build emits them, then one line per part with its
  * triangle count and volume; with -o writes the visible, non-ghost parts as a
  * binary STL, or as 3MF with named, coloured objects when the name ends in .3mf. Exit code 1 on a script error, 2 on a runtime failure.
  */
 #include <dirent.h>
+#include <pthread.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,12 +154,30 @@ static void pick_dump(TemenCore *core, size_t samples) {
     }
 }
 
+/* --timeout: a watchdog thread stops the build (temen_interrupt may be called from any thread). */
+typedef struct { TemenCore *core; double seconds; pthread_mutex_t lock; pthread_cond_t done_cv; int done; } Watchdog;
+
+static void *watchdog(void *arg) {
+    Watchdog *w = arg;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += (time_t)w->seconds;
+    until.tv_nsec += (long)((w->seconds - (double)(time_t)w->seconds) * 1e9);
+    if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&w->lock);
+    int rc = 0;
+    while (!w->done && rc == 0) rc = pthread_cond_timedwait(&w->done_cv, &w->lock, &until);
+    if (!w->done) temen_interrupt(w->core);
+    pthread_mutex_unlock(&w->lock);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     const char *input = NULL, *out = NULL;
     size_t pick_every = 0;
     const char *png = NULL, *views = "iso";
     int view_w = 480, view_h = 360, labels = 1, has_section = 0, section_axis = 0;
-    double section_value = 0;
+    double section_value = 0, timeout = 0, memory_mb = -1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
         else if (strcmp(argv[i], "--pick") == 0 && i + 1 < argc) pick_every = (size_t)atol(argv[++i]);
@@ -169,10 +190,12 @@ int main(int argc, char **argv) {
             if ((s[0] != 'x' && s[0] != 'y' && s[0] != 'z') || s[1] != '=') { fprintf(stderr, "--section is axis=value, e.g. y=5\n"); return 2; }
             has_section = 1; section_axis = s[0] - 'x'; section_value = atof(s + 2);
         }
+        else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) timeout = atof(argv[++i]);
+        else if (strcmp(argv[i], "--memory") == 0 && i + 1 < argc) memory_mb = atof(argv[++i]);
         else if (strcmp(argv[i], "--version") == 0) { puts(temen_version()); return 0; }
         else input = argv[i];
     }
-    if (!input) { fprintf(stderr, "usage: temencore <model.js | project-dir | project.temen> [-o out.stl | out.3mf] [--png out.png [--views iso,top] [--size 480x360] [--section y=5] [--no-labels]]\n"); return 2; }
+    if (!input) { fprintf(stderr, "usage: temencore <model.js | project-dir | project.temen> [-o out.stl | out.3mf] [--png out.png [--views iso,top] [--size 480x360] [--section y=5] [--no-labels]] [--timeout S] [--memory MB]\n"); return 2; }
 
     Files fs = {0};
     struct stat st;
@@ -189,7 +212,15 @@ int main(int argc, char **argv) {
     TemenCore *core = temen_new();
     if (!core) { fprintf(stderr, "cannot start the runtime\n"); return 2; }
     temen_set_message_fn(core, on_message, NULL);
+    if (memory_mb >= 0) temen_set_memory_limit(core, (size_t)(memory_mb * 1048576.0));
+    Watchdog w = { core, timeout, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0 };
+    pthread_t dog;
+    int watching = timeout > 0 && pthread_create(&dog, NULL, watchdog, &w) == 0;
     int status = temen_run(core, fs.files, fs.n);
+    if (watching) {
+        pthread_mutex_lock(&w.lock); w.done = 1; pthread_cond_signal(&w.done_cv); pthread_mutex_unlock(&w.lock);
+        pthread_join(dog, NULL);
+    }
     if (status != 0) {
         const char *file = temen_error_file(core);
         if (file) fprintf(stderr, "Error (%s:%d): %s\n", file, temen_error_line(core), temen_error(core));

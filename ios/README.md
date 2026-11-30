@@ -23,6 +23,9 @@ straight from the device to api.anthropic.com, billed to the key's account).
 
 ## What is in the app
 
+- A build is stopped after 120 s or by Stop, and fails with an error rather than ending the app when
+  it needs more memory than half of what iOS lets the app still allocate (`Model/ModelBuilder.swift`).
+
 - `App/MainApp.swift` the app entry; `Model/AppModel.swift` the state: the project, builds, the preview
   and the conversation, kept on disk in Application Support: a workspace per open project
   (`Workspaces/<id>/files/`, `chat.json`, …) and `Workspaces/index.json` (the open projects, the one

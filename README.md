@@ -45,9 +45,12 @@ npx temencad project.temen                 # a saved project archive
 npx temencad model.js -o out/model.3mf     # 3MF with named, coloured parts
 npx temencad model.js --parts              # plus one STL per part in model-parts/
 npx temencad model.js --plate prusa-mk4    # check the build volume (exit code 2 if it doesn't fit)
+npx temencad model.js --timeout 60 --memory 512   # stop a build after 60 s, or past 512 MB (defaults: 300 s, 1536 MB)
 npx temencad add parametric-hinge        # copy a catalogue package into ./main.js's project (--into project.temen)
 npx temencad --list-plates
 ```
+
+A build cannot hang or crash its host: one that runs past its time limit is stopped, and one that needs more memory than a build may use (the script and the geometry together) fails with an error at the line it reached, in the app, on the command line and on iOS alike.
 
 To use it in another project, install a packaged release. The release carries the built core; the repository does not, so a `github:` dependency cannot build anything.
 

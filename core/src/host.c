@@ -135,6 +135,8 @@ static void set_error(TemenCore *core, const char *msg, const char *file, int li
     core->error_line = line;
 }
 
+void temen_note_error(TemenCore *core, const char *msg) { set_error(core, msg, NULL, 0); }
+
 /* ------------------------------------------------------------- promises */
 
 static JsValue fulfilled(TemenCore *core, JsValue v) {
@@ -398,7 +400,12 @@ TemenCore *temen_new(void) {
     const char *thr = getenv("TEMEN_GC_THRESHOLD"); /* bytes of engine + host memory before a collection (floor after each) */
     if (thr) cfg.gc_threshold = (size_t)strtoull(thr, NULL, 10);
     core->vm = js_vm_new(&cfg);
-    if (!core->vm) { temen_free(core); return NULL; }
+    if (!core->vm || !temen_guard_init(core)) { temen_free(core); return NULL; }
+#ifdef __EMSCRIPTEN__
+    /* wasm32 memory stops at 2 GB (the build's default maximum): a build may hold 1.5 GB of it, which
+     * leaves the rest for the parts' meshes, exports and what the kernel allocates outside its meshes */
+    core->memory_limit = (size_t)1536 << 20;
+#endif
     core->cad_ns = core->api_begin = core->api_run = core->slot_a = core->slot_b = core->slot_c = js_undefined();
     js_gc_protect(core->vm, &core->cad_ns);
     js_gc_protect(core->vm, &core->api_begin);
@@ -443,8 +450,12 @@ void temen_free(TemenCore *core) {
     if (core->vm) forget_unhandled(core);
     if (core->ctx) js_context_free(core->ctx);
     if (core->vm) js_vm_free(core->vm);
+    temen_guard_free(core);
     free(core);
 }
+
+void temen_set_memory_limit(TemenCore *core, size_t bytes) { core->memory_limit = bytes; }
+size_t temen_memory_limit(const TemenCore *core) { return core->memory_limit; }
 
 void temen_set_message_fn(TemenCore *core, TemenMessageFn fn, void *ud) { core->message_fn = fn; core->message_ud = ud; }
 const char *temen_error(const TemenCore *core) { return core->error; }
@@ -613,6 +624,51 @@ int temen_check_script(TemenCore *core, const char *name, const char *source, si
     return 1;
 }
 
+/* Settles every part (one collection; they are rooted through the run's result) and copies out their meshes. */
+typedef struct { JsValue list; int status; } CollectArgs;
+static bool collect_parts(TemenCore *core, void *arg) {
+    CollectArgs *a = arg;
+    uint32_t n = js_array_length(a->list);
+    JsValue *hs = malloc((n ? n : 1) * sizeof *hs);
+    if (!hs) { set_error(core, "out of memory", NULL, 0); a->status = 2; return true; }
+    for (uint32_t i = 0; i < n; i++) {
+        JsValue d = js_array_get(a->list, i);
+        hs[i] = js_is_object(d) ? js_object_get(core->vm, d, temen_atom(core, "h")) : js_undefined();
+    }
+    temen_settle(core, hs, n);
+    free(hs);
+    if (temen_guard_stopped(core)) return true;
+    for (uint32_t i = 0; i < n; i++)
+        if (!collect_part(core, js_array_get(a->list, i))) { a->status = 2; return true; }
+    return true;
+}
+
+/* A failed run said why in the engine's words; when the guard ended it (a stop, the memory limit, the
+ * geometry kernel), say that instead, at the line the script had reached. */
+static void explain_failure(TemenCore *core, int *status) {
+    char msg[256];
+    if (temen_guard_stopped(core)) snprintf(msg, sizeof msg, "The build was stopped");
+    else if (core->memory_exceeded || (core->error && (strcmp(core->error, "out of memory") == 0 || strcmp(core->error, "Error: out of memory") == 0))) {
+        if (core->memory_limit)
+            snprintf(msg, sizeof msg, "The model needs more memory than a build may use (%zu MB)", core->memory_limit >> 20);
+        else
+            snprintf(msg, sizeof msg, "The model needs more memory than there is");
+    } else if (core->kernel_error[0]) snprintf(msg, sizeof msg, "%s", core->kernel_error);
+    else return;
+    char *file = core->error_file ? strdup(core->error_file) : NULL;
+    int line = core->error_line;
+    if (!file) { /* the engine's stop leaves the script's promise pending, as V8's termination does: the
+                  * context's last trace is where it stopped */
+        JsStackFrame fr[JS_TRACE_MAX];
+        size_t n = js_context_error_stack(core->ctx, fr, JS_TRACE_MAX);
+        const char *f = NULL;
+        if (temen_locate(core, fr, n, &f, &line)) file = strdup(f);
+    }
+    set_error(core, msg, file, line);
+    free(file);
+    *status = 1;
+}
+
 int temen_run(TemenCore *core, const TemenFile *files, size_t n_files) {
     double t0 = now_ms();
     free_parts(core);
@@ -623,6 +679,8 @@ int temen_run(TemenCore *core, const TemenFile *files, size_t n_files) {
     memset(&core->profile, 0, sizeof core->profile);
     for (size_t i = 0; i < core->n_annotations; i++) free(core->annotations[i]);
     core->n_annotations = 0;
+    core->kernel_error[0] = '\0';
+    core->memory_exceeded = false;
 
     core->files = calloc(n_files ? n_files : 1, sizeof *core->files);
     if (!core->files) { set_error(core, "out of memory", NULL, 0); return 2; }
@@ -635,12 +693,13 @@ int temen_run(TemenCore *core, const TemenFile *files, size_t n_files) {
     temen_fonts_set_project(core, core->files, core->n_files);
     if (!find_file(core, ENTRY)) { set_error(core, "The project has no " ENTRY, NULL, 0); return 1; }
 
-    if (!core->ctx) { if (!fresh_context(core)) return 2; }
+    int status = 0;
+    JsValue out;
+    temen_guard_begin(core);
+    if (!core->ctx) { if (!fresh_context(core)) { status = 2; goto done; } }
     else evict_project_modules(core);
     forget_unhandled(core);
 
-    int status = 0;
-    JsValue out;
     /* the run's state is reset before any of the project's modules evaluate (their top level can show()) */
     if (!js_call(core->ctx, core->api_begin, js_undefined(), NULL, 0, &out)) { core->slot_c = out; report_rejection(core, out, js_undefined()); status = 1; goto done; }
     static const uint16_t entry[] = { 'm', 'a', 'i', 'n', '.', 'j', 's' };
@@ -659,20 +718,10 @@ int temen_run(TemenCore *core, const TemenFile *files, size_t n_files) {
         JsValue res = js_promise_result(out);
         core->slot_a = res;
         JsValue list = js_object_get(core->vm, res, temen_atom(core, "parts"));
-        uint32_t n = js_array_length(list);
-        {   /* evaluate every part after one collection (they are rooted through res) */
-            JsValue *hs = malloc((n ? n : 1) * sizeof *hs);
-            if (!hs) { set_error(core, "out of memory", NULL, 0); status = 2; goto done; }
-            for (uint32_t i = 0; i < n; i++) {
-                JsValue d = js_array_get(list, i);
-                hs[i] = js_is_object(d) ? js_object_get(core->vm, d, temen_atom(core, "h")) : js_undefined();
-            }
-            temen_settle(core, hs, n);
-            free(hs);
-        }
-        for (uint32_t i = 0; i < n; i++) {
-            if (!collect_part(core, js_array_get(list, i))) { status = 2; goto done; }
-        }
+        CollectArgs ca = { list, 0 };
+        /* the parts' booleans evaluate here, outside any native: under the guard as the natives are */
+        if (!temen_guard_call(core, collect_parts, &ca) || temen_guard_stopped(core)) { status = 1; goto done; }
+        if (ca.status) { status = ca.status; goto done; }
         JsValue prof = js_object_get(core->vm, res, temen_atom(core, "profile"));
         if (js_is_object(prof)) {
             core->profile.declared = 1;
@@ -684,11 +733,13 @@ int temen_run(TemenCore *core, const TemenFile *files, size_t n_files) {
         }
     }
 done:
+    if (status != 0) explain_failure(core, &status);
     core->slot_a = core->slot_b = core->slot_c = js_undefined();
     forget_unhandled(core);
     /* the run's geometry is garbage now except what modules still hold at top level: free it
      * (Manifold objects are released by their finalizers) rather than wait for the next build */
     js_gc_collect(core->vm);
+    temen_guard_end(core);
     core->last_ms = now_ms() - t0;
     return status;
 }

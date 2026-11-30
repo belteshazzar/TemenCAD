@@ -78,6 +78,29 @@ void temen_set_message_fn(TemenCore *core, TemenMessageFn fn, void *ud);
 int temen_run(TemenCore *core, const TemenFile *files, size_t n_files);
 
 /*
+ * The memory a run may use: the engine's heap and the geometry kernel's meshes together, in bytes;
+ * 0 = no limit (the default natively; 1.5 GB in the WebAssembly build). Past it the run ends with
+ * the build error "The model needs more memory than a build may use (N MB)" at the line the script
+ * had reached. Running out of system memory first ends the run the same way, where the system says
+ * so (WebAssembly, and a native allocator that returns NULL): it is no longer a crash. A native host
+ * that is killed rather than refused (iOS) should set a limit below what it may use.
+ * The kernel's meshes are counted for the whole process, so cores that build at once share the limit.
+ */
+void   temen_set_memory_limit(TemenCore *core, size_t bytes);
+size_t temen_memory_limit(const TemenCore *core);
+
+/*
+ * Stops the run in progress: the script at its next instruction, a boolean evaluation between its
+ * sub-booleans. temen_run then returns 1 with the error "The build was stopped" at the line the
+ * script had reached. May be called from any thread (not from a signal handler); a call when no run
+ * is in progress is forgotten when the next run starts. A host keeps its own time limit with this.
+ */
+void temen_interrupt(TemenCore *core);
+
+/* Bytes the geometry kernel's meshes hold now, every core of the process together (a diagnostic). */
+size_t temen_geometry_held(void);
+
+/*
  * Checks one script's syntax as a run would compile it, without running it or loading what it imports:
  * for an editor, on every pause in typing. `name` decides the rules: main.js may return at top level.
  * Returns 0 when it compiles; 1 on a syntax error, with the message (static) in *message, its 1-based

@@ -109,7 +109,7 @@ add_library(miniz STATIC third_party/miniz/miniz.c)
 target_compile_definitions(miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
 
 # ---- the core library -------------------------------------------------------
-add_library(temencore STATIC src/host.c src/natives.c src/text.c src/image.c src/archive.c src/export.c src/pick.c src/render.c src/conversation.c src/json.c src/codec.c ${PRELUDE_HDR} ${FONT_HDRS})
+add_library(temencore STATIC src/host.c src/guard.cpp src/natives.c src/text.c src/image.c src/archive.c src/export.c src/pick.c src/render.c src/conversation.c src/json.c src/codec.c ${PRELUDE_HDR} ${FONT_HDRS})
 target_include_directories(temencore
   PUBLIC include
   PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${MANIFOLD_DIR}/bindings/c/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
@@ -122,12 +122,20 @@ if(WIN32)
   target_compile_definitions(temencore PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 target_link_libraries(temencore PUBLIC lamassu manifoldc manifold PRIVATE miniz)
+# Manifold's mesh buffers are allocated through the core (src/manifold_alloc.h, src/guard.cpp): counted
+# against a build's memory limit, and a refusal throws std::bad_alloc where Manifold's release build
+# would write through the null pointer. The guard catches it, so the kernel needs exceptions everywhere.
+target_compile_options(manifold PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/src/manifold_alloc.h)
+if(NOT MSVC)
+  target_compile_options(temencore PRIVATE -fexceptions)
+endif()
 
 # ---- native command line tool ------------------------------------------------
 if(NOT EMSCRIPTEN)
   add_executable(temencore-cli tools/temencore.c)
   set_target_properties(temencore-cli PROPERTIES OUTPUT_NAME temencore)
-  target_link_libraries(temencore-cli PRIVATE temencore)
+  find_package(Threads REQUIRED)
+  target_link_libraries(temencore-cli PRIVATE temencore Threads::Threads)
 endif()
 
 # ---- WebAssembly module -------------------------------------------------------

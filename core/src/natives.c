@@ -86,9 +86,12 @@ void temen_settle(TemenCore *core, const JsValue *handles, size_t n) {
     while (i < n && !handle_lazy(handles[i])) i++;
     if (i == n) return;
     js_gc_collect(core->vm); /* the handles are the caller's, rooted: only unreachable shapes go */
+    ManifoldExecutionContext *ec = temen_guard_context(core);
     for (; i < n; i++) {
         TemenShape *s = js_host_object_ptr(handles[i], &SHAPE_CLASS);
         if (!s || !s->lazy) continue;
+        /* evaluated under the run's context, so temen_interrupt stops it between sub-booleans */
+        if (ec) temen_attach_context(s->m, ec);
         manifold_status(s->m); /* evaluates the tree */
         s->lazy = 0;
         measure(core, handles[i], s->m);
@@ -700,8 +703,9 @@ static bool solid_from_arrays(JsContext *ctx, float *pos, size_t nv, uint32_t *t
     return ret_handle(core, m, result);
 }
 
-/* Host entry (temencad.h): the part of a closed mesh with coordinate[axis] <= value, cut face filled. */
-int temen_cut_mesh(TemenCore *core, const float *positions, size_t n_verts, const uint32_t *indices, size_t n_tris,
+/* temen_cut_mesh (temencad.h), which guard.cpp runs under its guard: the part of a closed mesh with
+ * coordinate[axis] <= value, cut face filled. */
+int temen_cut_mesh_unguarded(TemenCore *core, const float *positions, size_t n_verts, const uint32_t *indices, size_t n_tris,
                    int axis, double value, TemenPart *out) {
     memset(out, 0, sizeof *out);
     if (axis < 0 || axis > 2 || !n_tris) return 1;
@@ -1137,7 +1141,7 @@ static bool n_where(JsContext *ctx, JsValue this_val, const JsValue *args, int a
 
 /* -------------------------------------------------------- install */
 
-typedef struct { const char *name; JsNativeFn fn; } Entry;
+typedef TemenNativeEntry Entry;
 static const Entry ENTRIES[] = {
     { "cube", n_cube }, { "cylinder", n_cylinder }, { "sphere", n_sphere },
     { "boolean", n_boolean }, { "batch", n_batch }, { "hull", n_hull }, { "hullPoints", n_hull_points },
@@ -1161,7 +1165,8 @@ bool temen_install_cad(TemenCore *core) {
     if (js_is_undefined(ns)) return false;
     core->cad_ns = ns;
     for (size_t i = 0; i < sizeof ENTRIES / sizeof ENTRIES[0]; i++) {
-        JsValue fn = js_native_new(core->ctx, ENTRIES[i].name, ENTRIES[i].fn, NULL);
+        /* through the guard (guard.cpp): a geometry kernel failure becomes a build error, not a crash */
+        JsValue fn = js_native_new(core->ctx, ENTRIES[i].name, temen_guarded_native, (void *)&ENTRIES[i]);
         if (js_is_undefined(fn)) return false;
         core->slot_a = fn;
         if (!temen_object_set(core, core->cad_ns, ENTRIES[i].name, fn)) return false;

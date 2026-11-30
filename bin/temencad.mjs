@@ -61,15 +61,23 @@ Options:
       --report <file>   Write a JSON report: parts (bounds, volume, surface area, centre of mass), warnings with
                         file and line, echo lines, the plate check and the --check results
       --into <file>     For "add": the project to add to (default ./main.js)
+      --timeout <s>     Stop a build that runs longer than this many seconds (default 300; 0 = no limit)
+      --memory <MB>     The memory a build may use, script and geometry together (default 1536)
   -q, --quiet           Only print errors
   -h, --help            Show this help
 `;
 
+/* A build that never finishes would hang an unattended run (CI, an agent): every build has a time limit. */
+const DEFAULT_TIMEOUT = 300;
+const seconds = (s) => { const v = Number(s); if (!(v >= 0)) fail('--timeout needs a number of seconds (0 = no limit)'); return v; };
+const megabytes = (s) => { const v = Number(s); if (!(v > 0) || v > 2048) fail('--memory needs megabytes, from 1 to 2048'); return Math.round(v * 1048576); };
+const limits = (o) => ({ timeout: o.timeout, memoryLimit: o.memory });
+
 function parseArgs(argv) {
-  const o = { script: null, output: null, parts: false, plate: null, quiet: false, add: null, into: null, png: null, size: [960, 720], views: ['iso'], section: null, labels: true, check: false, report: null };
+  const o = { script: null, output: null, parts: false, plate: null, quiet: false, add: null, into: null, png: null, size: [960, 720], views: ['iso'], section: null, labels: true, check: false, report: null, timeout: DEFAULT_TIMEOUT, memory: null };
   if (argv[0] === 'api') { apiCommand(argv.slice(1)); process.exit(0); }
   if (argv[0] === 'eval') { o.eval = argv.slice(1).join(' '); if (!o.eval.trim()) fail('eval needs an expression, e.g. temencad eval "screw(\'M4\')"'); return o; }
-  if (argv[0] === 'test') { o.test = []; o.strict = false; o.json = false; for (let i = 1; i < argv.length; i++) { const a = argv[i]; if (a === '--check') o.check = true; else if (a === '--strict') o.strict = true; else if (a === '--json') o.json = true; else if (a.startsWith('-')) fail(`Unknown option ${a}`); else o.test.push(a); } if (!o.test.length) o.test.push('.'); return o; }
+  if (argv[0] === 'test') { o.test = []; o.strict = false; o.json = false; for (let i = 1; i < argv.length; i++) { const a = argv[i]; if (a === '--check') o.check = true; else if (a === '--strict') o.strict = true; else if (a === '--json') o.json = true; else if (a === '--timeout') o.timeout = seconds(argv[++i]); else if (a === '--memory') o.memory = megabytes(argv[++i]); else if (a.startsWith('-')) fail(`Unknown option ${a}`); else o.test.push(a); } if (!o.test.length) o.test.push('.'); return o; }
   if (argv[0] === 'add') { o.add = argv[1] ?? fail(USAGE); argv = argv.slice(2); }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -86,6 +94,8 @@ function parseArgs(argv) {
     else if (a === '--check') o.check = true;
     else if (a === '--report') o.report = argv[++i];
     else if (a === '--size') { const m = (argv[++i] ?? '').match(/^(\d+)x(\d+)$/i); if (!m) fail('--size needs WxH in pixels, e.g. 960x720'); o.size = [+m[1], +m[2]]; }
+    else if (a === '--timeout') o.timeout = seconds(argv[++i]);
+    else if (a === '--memory') o.memory = megabytes(argv[++i]);
     else if (a === '-q' || a === '--quiet') o.quiet = true;
     else if (a.startsWith('-')) fail(`Unknown option ${a}\n\n${USAGE}`);
     else if (!o.script) o.script = a;
@@ -117,7 +127,7 @@ function apiCommand(args) {
 }
 
 /** temencad eval: run an expression (or statements) as a script and print what it evaluates to. */
-async function evalCommand(code, log) {
+async function evalCommand(code, log, opts) {
   const isExpression = !/[;\n]/.test(code.trim()) && !/^\s*(const|let|var|return|if|for|while)\b/.test(code.trim());
   const body = isExpression
     ? `const __v = (${code});\nif (__v instanceof Shape) echo({ volume: __v.volume(), surfaceArea: __v.surfaceArea(), bounds: __v.bounds() }); else echo(__v);\nreturn __v instanceof Shape ? __v : [];`
@@ -125,6 +135,7 @@ async function evalCommand(code, log) {
   const project = new Project(); project.set(ENTRY, body);
   try {
     const result = await buildProject(project, {
+      ...limits(opts),
       onLog: (t) => log(t.replace(/^ECHO \(line \d+\): /, '')),
       onWarn: (m) => console.error(`Warning: ${m.text}`),
     });
@@ -162,7 +173,7 @@ async function testCommand(opts, log) {
     let r = { file: rel, ok: true, warnings, parts: 0, ms: 0, problems: [] };
     try {
       const project = loadProject(file);
-      const result = await buildProject(project, { onWarn: (m) => warnings.push(`${m.text}${m.line ? ` (line ${m.line})` : ''}`) });
+      const result = await buildProject(project, { ...limits(opts), onWarn: (m) => warnings.push(`${m.text}${m.line ? ` (line ${m.line})` : ''}`) });
       r.parts = result.meshes.filter((m) => !m.ghost && !m.hidden).length; r.ms = +result.ms.toFixed(0);
       if (opts.check) for (const m of result.meshes) { if (m.ghost || m.hidden) continue; const p = printabilityOfMesh(m.positions, m.indices); for (const pr of p.problems) r.problems.push(`${m.name}: ${pr}`); }
       if (!r.parts) r.problems.push('no visible parts');
@@ -206,7 +217,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const log = opts.quiet ? () => {} : (s) => console.log(s);
   if (opts.add) return addPackage(opts.add, opts.into ?? 'main.js', log);
-  if (opts.eval !== undefined) return evalCommand(opts.eval, (s) => console.log(s));
+  if (opts.eval !== undefined) return evalCommand(opts.eval, (s) => console.log(s), opts);
   if (opts.test) return testCommand(opts, (s) => console.log(s));
   const scriptPath = resolve(opts.script);
   let project;
@@ -224,6 +235,7 @@ async function main() {
   let result;
   try {
     result = await buildProject(project, {
+      ...limits(opts),
       onLog: (t) => { logs.push(t); log(t); },
       onWarn: (m) => { warnings.push({ text: m.text, file: m.file ?? null, line: m.line ?? null }); console.error(`Warning${where(m)}: ${m.text}`); },
     });

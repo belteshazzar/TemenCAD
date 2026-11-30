@@ -27,6 +27,12 @@ Mesh buffers go straight into a `SCNGeometry` (SceneKit) or a `MeshResource` (Re
 annotations are the JSON records `dimension()` and `mark()` produce, and `profile` is the printer
 profile the script declared.
 
+A build cannot take the app down. Set `core.memoryLimit` (bytes, the script and the geometry together;
+on iOS below what the app may still use, `os_proc_available_memory()`) and a build that needs more
+fails with "The model needs more memory than a build may use"; `build(files:timeLimit:)` stops one
+still running after that many seconds, and `core.stopHandle.stop()` stops one from any thread (a Stop
+button). Either fails with "The build was stopped" at the line the script had reached.
+
 `.temen` projects (plain zips) open and save without a `TemenCore`, with the web app's rules:
 
 ```swift

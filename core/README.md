@@ -199,6 +199,30 @@ The JavaScript modelling layer that preceded the core (`runner.js`, `cad.js` and
 CLI's `--check` runs `src/mesh-check.js` over the built buffers. CI installs the Emscripten SDK and
 runs `npm run core:wasm` before the tests and the site build.
 
+## Limits: memory and time
+
+A build has one memory limit for the script engine's heap and Manifold's meshes together
+(`temen_set_memory_limit`; 1.5 GB in the wasm build, none natively unless the host sets one).
+`src/guard.cpp` holds it: Manifold's mesh buffers are allocated through the core
+(`src/manifold_alloc.h`, force-included into Manifold's sources) and counted, and the engine's
+own heap limit is kept at what the geometry leaves (`js_vm_set_heap_limit`). An allocation the
+limit or the system refuses throws `std::bad_alloc` inside Manifold; every `__cad` native runs
+through `temen_guarded_native`, which catches it before it reaches the engine and ends the run
+with "The model needs more memory than a build may use". This also closes a crash: Manifold's
+release build does not check `malloc`, so running out of memory wrote through a null pointer
+(silent corruption under wasm, where address 0 is ordinary memory).
+
+`temen_interrupt` (any thread) stops a run: the script at its next instruction, a boolean being
+evaluated between its sub-booleans (Manifold's `ExecutionContext`, attached as shapes settle).
+The run fails with "The build was stopped" at the line it reached, and the jobs it left queued
+are dropped (`js_discard_jobs`). Hosts keep the time limit: the native `temencore` tool and the
+Swift package with a timer (`--timeout`, `build(files:timeLimit:)`), the browser by ending its
+worker (Cancel), the Node command line by ending a worker thread (`--timeout`, default 300 s).
+
+Known: Manifold caches the partitions it refines spheres with, process-wide and without a bound
+(`subdivision.cpp`); a sphere with tens of thousands of segments leaves its partitions held,
+counted against later builds' limit.
+
 ## Regression test
 
 `core/test/diff.mjs` builds every script under `test/` and the demo script on the core and compares
@@ -225,6 +249,7 @@ language's order (array-index names ascending, then insertion order), so parts f
 `core/swift/` is the Swift package: `build-xcframework.sh` builds the core, lamassu, Manifold and
 Clipper2 with CMake for macOS (arm64 + x86_64), iOS and the iOS simulator and merges them into
 `TemenCore.xcframework`; the `TemenCAD` target wraps the C API (`TemenCore().build(files:)` →
-parts as float and index buffers, messages with script lines, annotations, the printer profile).
+parts as float and index buffers, messages with script lines, annotations, the printer profile;
+`memoryLimit`, a `timeLimit` per build and a `stopHandle` to stop one from another thread).
 `swift test` in that folder builds a cube, a multi-file project with text and a profile, and an
 assert failure with its line. See `core/swift/README.md`.
