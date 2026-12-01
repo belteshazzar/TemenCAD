@@ -2,7 +2,7 @@ name: Release the package
 
 # A tag v<version> builds the wasm core, packs the npm tarball with it inside, proves the tarball works when installed,
 # and attaches it to a GitHub release. Projects depend on that file:
-#   "temencad": "https://github.com/belteshazzar/TemenCAD/releases/download/v0.3.0/temencad-0.3.0.tgz"
+#   "temencad": "https://github.com/belteshazzar/TemenCAD/releases/download/v0.3.1/temencad-0.3.1.tgz"
 on:
   push:
     tags: ['v*']
