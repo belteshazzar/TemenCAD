@@ -55,7 +55,7 @@ A build cannot hang or crash its host: one that runs past its time limit is stop
 To use it in another project, install a packaged release. The release carries the built core; the repository does not, so a `github:` dependency cannot build anything.
 
 ```sh
-npm install https://github.com/belteshazzar/TemenCAD/releases/download/v0.3.0/temencad-0.3.0.tgz
+npm install https://github.com/belteshazzar/TemenCAD/releases/download/v0.3.1/temencad-0.3.1.tgz
 ```
 
 The [releases page](https://github.com/belteshazzar/TemenCAD/releases) lists them. Pushing a `v<version>` tag that matches `package.json` builds the core, packs it, checks the tarball installs and builds a model on its own (`npm run pack:check`) and publishes it.
