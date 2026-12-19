@@ -115,6 +115,11 @@ straight from the device to api.anthropic.com, billed to the key's account).
   the web app uses: the API reference (generated from `api.html`), the editor's completion entries
   (generated from `src/api-catalog.js`) and the modelling rules (`src/assistant-rules.txt`).
   Run `ios/scripts/sync-resources.sh` after changing any of them and commit the copies.
+- `Resources/licenses.json` is what Settings → Open-Source Licences shows (`Views/LicensesView.swift`):
+  every component that ships in the app with its licence text, written by `ios/scripts/sync-licenses.mjs`
+  (which `sync-resources.sh` runs) from the licence files in this repository and its submodules. The two
+  texts no checkout holds (Clipper2, which CMake fetches, and the Unicode licence) are in
+  `ios/scripts/licenses/`. Add a component to the list in that script when the app starts to ship one.
 
 ## Developing without spending tokens
 
@@ -135,7 +140,9 @@ those files to the next message as if picked in the chat; `-TemenAddFiles "/a/fo
 `touch:/path` to date a file as changed elsewhere; for files `files`, `fileopen:name`, `newscript:name`,
 `renamefile:a.js>b.js`, `removefile:name`, `addfile:/path`; in the open editor `cursor:text` puts the
 cursor after that text, `type:text` types it through the keyboard path, ⏎ for Return, ⇥ for Tab and ‚ for
-a comma, `editbuild` presses Build, `wait:seconds`). None of them exist in release builds.
+a comma, `editbuild` presses Build, `wait:seconds`). `-TemenSettings ""` opens Settings at launch,
+`-TemenSettings licenses` the licences list and `-TemenSettings licenses/Manifold` one component.
+None of them exist in release builds.
 
 ## Not yet
 

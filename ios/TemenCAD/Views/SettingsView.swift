@@ -5,9 +5,10 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var key = ""
     @State private var model = Agent.defaultModel
+    @State private var path: [String] = []
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
                 Section {
                     SecureField("sk-ant-…", text: $key).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -27,7 +28,10 @@ struct SettingsView: View {
                 } footer: {
                     Text("Saving a project then includes this conversation, its undo points and the photos and PDFs you attached, so it carries on wherever the file is opened (here, another device, or TemenCAD on the web). Anyone you share the file with can read it.")
                 }
-                Section { LabeledContent("Modelling core", value: TemenCoreVersion.string) }
+                Section {
+                    LabeledContent("Modelling core", value: TemenCoreVersion.string)
+                    NavigationLink("Open-Source Licences", value: "licenses")
+                }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -37,7 +41,22 @@ struct SettingsView: View {
                     Button("Save") { app.apiKey = key.trimmingCharacters(in: .whitespacesAndNewlines); app.model = model; dismiss() }
                 }
             }
-            .onAppear { key = app.apiKey; model = app.model }
+            .navigationDestination(for: String.self) { place in
+                if place == "licenses" {
+                    LicensesView()
+                } else if let component = LicensedComponent.all.first(where: { $0.name == place }) {
+                    LicenseDetailView(component: component)
+                }
+            }
+            .onAppear {
+                key = app.apiKey; model = app.model
+                #if DEBUG
+                // -TemenSettings "licenses" or "licenses/Manifold": Settings opens there (ios/README.md)
+                if let place = UserDefaults.standard.string(forKey: "TemenSettings"), path.isEmpty {
+                    path = place.split(separator: "/").map(String.init)
+                }
+                #endif
+            }
         }
     }
 }

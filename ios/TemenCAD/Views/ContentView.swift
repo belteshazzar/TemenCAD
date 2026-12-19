@@ -51,6 +51,7 @@ struct ContentView: View {
         .onAppear {
             if !app.hasKey { showSettings = true }
             #if DEBUG
+            if UserDefaults.standard.string(forKey: "TemenSettings") != nil { showSettings = true } // -TemenSettings: open there
             app.runAutoPrompt()
             #endif
         }
